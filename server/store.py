@@ -22,12 +22,12 @@ def uid(prefix):
 
 
 @contextmanager
-def transaction():
+def transaction(write=True):
     con = sqlite3.connect(DATA / 'studio.sqlite', timeout=30)
     con.row_factory = sqlite3.Row
     con.execute('PRAGMA foreign_keys=ON')
     try:
-        con.execute('BEGIN IMMEDIATE')
+        con.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
         yield con
         con.commit()
     except Exception:
@@ -38,6 +38,9 @@ def transaction():
 
 
 def init():
+    # WAL lets polling readers and background writes make progress independently.
+    with sqlite3.connect(DATA / 'studio.sqlite', timeout=30) as con:
+        con.execute('PRAGMA journal_mode=WAL')
     with transaction() as con:
         con.executescript('''
         CREATE TABLE IF NOT EXISTS records (
@@ -49,9 +52,17 @@ def init():
             status TEXT NOT NULL, input TEXT NOT NULL, error TEXT,
             created TEXT NOT NULL, updated TEXT NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(status, created);
         CREATE UNIQUE INDEX IF NOT EXISTS active_job ON jobs(item_id, kind)
             WHERE status IN ('queued', 'running');
         ''')
+        con.execute('CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value INTEGER NOT NULL)')
+        con.execute("INSERT OR IGNORE INTO metadata(key,value) VALUES('revision',0)")
+        for table in ('records', 'jobs'):
+            for event in ('INSERT', 'UPDATE', 'DELETE'):
+                con.execute(f'''CREATE TRIGGER IF NOT EXISTS revision_{table}_{event}
+                    AFTER {event} ON {table} BEGIN
+                    UPDATE metadata SET value=value+1 WHERE key='revision'; END''')
         # Processes are not retained when the Cloud machine restarts.
         con.execute("UPDATE jobs SET status='failed', error='Tiến trình đã dừng. Có thể chạy lại tác vụ.', updated=? WHERE status='running'", (now(),))
 

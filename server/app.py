@@ -19,6 +19,7 @@ from .store import DATA, MEDIA, all_records, get, init, now, put, transaction, u
 from .products import FIELDS, http_url, number, preview, read_csv
 from .connectors import REGISTRY, adapter, encrypt, public
 from . import media
+from .workflow import approved_content, render_inputs
 
 app = Flask(__name__, static_folder=None)
 app.config['MAX_CONTENT_LENGTH'] = 45 * 1024 * 1024
@@ -42,9 +43,10 @@ def check_version(item, data):
         raise ValueError('Nội dung đã thay đổi. Tải lại trước khi lưu để giữ các thay đổi mới.')
 
 
-def changed(con, item, media_changed=False):
+def changed(con, item, media_changed=False, approval_changed=True):
     item['version'] += 1
-    item['approved_id'] = None
+    if approval_changed:
+        item['approved_id'] = None
     item['updated'] = now()
     if media_changed:
         item['video'] = None
@@ -84,7 +86,14 @@ def errors(error):
 
 @app.get('/api/state')
 def state():
-    with transaction() as con:
+    with transaction(write=False) as con:
+        revision = con.execute("SELECT value FROM metadata WHERE key='revision'").fetchone()['value']
+        etag = f'studio-{revision}'
+        if request.if_none_match.contains_weak(etag):
+            response = app.response_class(status=304)
+            response.set_etag(etag)
+            response.headers['Cache-Control'] = 'private, no-cache'
+            return response
         products = all_records(con, 'product')
         for product in products:
             reasons = []
@@ -115,13 +124,21 @@ def state():
         by_id = {product['id']: product for product in products}
         for item in items:
             item['issues'] = readiness(item, by_id.get(item['product']['id']))
-        jobs = [dict(row) for row in con.execute('SELECT id,item_id,kind,status,error,created,updated FROM jobs ORDER BY created DESC LIMIT 100')]
+        jobs = [dict(row) for row in con.execute('''
+            SELECT id,item_id,kind,status,error,created,updated FROM jobs
+            WHERE status IN ('queued','running') OR id IN (
+                SELECT id FROM jobs WHERE status NOT IN ('queued','running') ORDER BY created DESC LIMIT 50
+            ) ORDER BY created DESC
+        ''')]
         settings = all_records(con, 'settings')
-        return jsonify(products=products, batches=all_records(con, 'batch'), items=items,
+        response = jsonify(products=products, batches=all_records(con, 'batch'), items=items,
                        connections=[public(c) for c in all_records(con, 'connection')],
                        posts=all_records(con, 'post'), comments=all_records(con, 'comment'),
                        reports=all_records(con, 'report'), jobs=jobs,
                        prompts=settings[0]['prompts'] if settings else DEFAULT_PROMPTS)
+        response.set_etag(etag)
+        response.headers['Cache-Control'] = 'private, no-cache'
+        return response
 
 
 @app.post('/api/products/preview')
@@ -196,6 +213,8 @@ def update_item(id):
     with transaction() as con:
         item = get(con, 'item', id)
         check_version(item, data)
+        old_render = render_inputs(item)
+        old_approval = approved_content(item)
         scenes = data.get('scenes', item['scenes'])
         if not isinstance(scenes, list) or len(scenes) > 12:
             raise ValueError('Mỗi video tối đa 12 cảnh.')
@@ -210,9 +229,11 @@ def update_item(id):
             for key in ('image', 'audio'):
                 if clean[key]:
                     media.file_path(clean[key])
+            clean['id'] = str(scene.get('id') or uid('scene'))[:80]
             clean['duration'] = duration
             cleaned.append(clean)
-        media_changed = cleaned != item['scenes'] or data.get('silent', item['silent']) != item['silent']
+        if len({scene['id'] for scene in cleaned}) != len(cleaned):
+            raise ValueError('Mỗi cảnh cần mã riêng. Tạo lại bản sao cảnh để có mã mới.')
         item['scenes'] = cleaned
         item['caption'] = str(data.get('caption', item['caption']))[:10000]
         item['prompts'] = {k: str(data.get('prompts', item['prompts']).get(k, ''))[:12000] for k in DEFAULT_PROMPTS}
@@ -230,9 +251,11 @@ def update_item(id):
         if subid and any(other['id'] != id and other.get('subid') == subid for other in tracked):
             raise ValueError('SubID đã dùng cho một biến thể khác. Chọn mã riêng để đối chiếu chính xác.')
         item['subid'] = subid
-        item['link_checked'] = bool(data.get('link_checked', False)) and bool(url) and not url_changed
+        item['link_checked'] = bool(data.get('link_checked', item['link_checked'])) and bool(url) and not url_changed
         # On first input, save the URL then confirm destination in a separate save.
-        changed(con, item, media_changed)
+        media_changed = old_render != render_inputs(item)
+        approval_changed = media_changed or old_approval != approved_content(item)
+        changed(con, item, media_changed, approval_changed)
     return jsonify(item)
 
 
@@ -312,37 +335,84 @@ def batch_prompts(id):
     return jsonify(updated=len(items))
 
 
-@app.post('/api/items/<id>/jobs')
-def enqueue(id):
-    data = body()
+def create_job(con, item, data):
     kind = data.get('kind')
     if kind not in ('text', 'image', 'speech', 'render'):
         raise ValueError('Loại tác vụ không hợp lệ.')
+    check_version(item, data)
+    if kind == 'render':
+        if not item['scenes'] or any(not scene.get('image') or not scene.get('text', '').strip() for scene in item['scenes']):
+            raise ValueError('Mỗi cảnh cần ảnh tải lên và chữ phụ đề trước khi dựng.')
+        if not item['silent'] and any(not scene.get('audio') or scene.get('spoken_text') != scene.get('narration') for scene in item['scenes']):
+            raise ValueError('Tạo hoặc tải audio đúng lời đọc cho từng cảnh, hoặc chọn dựng không lời đọc.')
+    else:
+        connection = get(con, 'connection', data.get('connection_id', ''))
+        adapter(connection, kind)
+        if kind in ('image', 'speech'):
+            index = int(data.get('scene', -1))
+            if not 0 <= index < len(item['scenes']):
+                raise ValueError('Chọn một cảnh đang có trong video.')
+            scene = item['scenes'][index]
+            if kind == 'speech' and not scene.get('narration', '').strip():
+                raise ValueError('Nhập lời đọc trước khi tạo giọng.')
+    job = {'id': uid('job'), 'item_id': item['id'], 'kind': kind, 'status': 'queued',
+           'input': json.dumps({'item': item, 'connection_id': data.get('connection_id'), 'scene': data.get('scene')}, ensure_ascii=False),
+           'created': now()}
+    try:
+        con.execute('INSERT INTO jobs(id,item_id,kind,status,input,created,updated) VALUES(:id,:item_id,:kind,:status,:input,:created,:created)', job)
+    except sqlite3.IntegrityError:
+        raise ValueError('Tác vụ cùng loại đang chờ hoặc đang chạy cho video này.')
+    return job['id']
+
+
+@app.post('/api/items/<id>/jobs')
+def enqueue(id):
+    data = body()
     with transaction() as con:
-        item = get(con, 'item', id)
-        check_version(item, data)
-        if kind == 'render':
-            if not item['scenes'] or any(not s.get('image') or not s.get('text', '').strip() for s in item['scenes']):
-                raise ValueError('Mỗi cảnh cần ảnh tải lên và chữ phụ đề trước khi dựng.')
-            if not item['silent'] and any(not s.get('audio') or s.get('spoken_text') != s.get('narration') for s in item['scenes']):
-                raise ValueError('Tạo hoặc tải audio đúng lời đọc cho từng cảnh, hoặc chọn dựng không lời đọc.')
-        else:
-            connection = get(con, 'connection', data.get('connection_id', ''))
-            adapter(connection, kind)
-            if kind in ('image', 'speech'):
-                index = int(data.get('scene', -1))
-                if not 0 <= index < len(item['scenes']):
-                    raise ValueError('Chọn một cảnh đang có trong video.')
-                scene = item['scenes'][index]
-                if kind == 'speech' and not scene.get('narration', '').strip():
-                    raise ValueError('Nhập lời đọc trước khi tạo giọng.')
-        job = {'id': uid('job'), 'item_id': id, 'kind': kind, 'status': 'queued',
-               'input': json.dumps({'item': item, 'connection_id': data.get('connection_id'), 'scene': data.get('scene')}, ensure_ascii=False), 'created': now()}
-        try:
-            con.execute('INSERT INTO jobs(id,item_id,kind,status,input,created,updated) VALUES(:id,:item_id,:kind,:status,:input,:created,:created)', job)
-        except sqlite3.IntegrityError:
-            raise ValueError('Tác vụ cùng loại đang chờ hoặc đang chạy cho video này.')
-    return jsonify(id=job['id']), 202
+        job_id = create_job(con, get(con, 'item', id), data)
+    return jsonify(id=job_id), 202
+
+
+@app.post('/api/batches/<id>/render')
+def render_batch(id):
+    data = body()
+    queued, skipped = [], []
+    versions = data.get('versions')
+    if not isinstance(versions, dict):
+        raise ValueError('Cần phiên bản đã xem của từng nội dung trong lô.')
+    with transaction() as con:
+        get(con, 'batch', id)
+        items = [item for item in all_records(con, 'item') if item['batch_id'] == id]
+        for item in items:
+            try:
+                check_version(item, {'version': versions.get(item['id'])})
+                if item.get('video'):
+                    raise ValueError('Đã có video của bản hiện tại.')
+                job_id = create_job(con, item, {'kind': 'render', 'version': item['version']})
+                queued.append({'item_id': item['id'], 'job_id': job_id})
+            except ValueError as error:
+                skipped.append({'item_id': item['id'], 'reason': str(error)})
+    return jsonify(queued=queued, skipped=skipped)
+
+
+@app.post('/api/jobs/<id>/retry')
+def retry_job(id):
+    data = body()
+    with transaction() as con:
+        job = con.execute('SELECT * FROM jobs WHERE id=?', (id,)).fetchone()
+        if not job or job['status'] not in ('failed', 'cancelled'):
+            raise ValueError('Chỉ chạy lại tác vụ lỗi hoặc đã dừng.')
+        previous = json.loads(job['input'])
+        item = get(con, 'item', job['item_id'])
+        request_data = {'kind': job['kind'], 'version': data.get('version'), 'connection_id': previous.get('connection_id')}
+        if job['kind'] in ('image', 'speech'):
+            old_scene = previous['item']['scenes'][int(previous['scene'])]
+            matches = [index for index, scene in enumerate(item['scenes']) if old_scene.get('id') and scene.get('id') == old_scene['id']]
+            if len(matches) != 1:
+                raise ValueError('Cảnh cũ đã thay đổi hoặc thiếu mã. Chọn cảnh trong editor để tạo lại.')
+            request_data['scene'] = matches[0]
+        job_id = create_job(con, item, request_data)
+    return jsonify(id=job_id), 202
 
 
 @app.post('/api/jobs/<id>/cancel')
@@ -372,7 +442,7 @@ def run_job(job):
             if not isinstance(result.get('scenes'), list) or not 1 <= len(result['scenes']) <= 12:
                 raise ValueError('AI cần trả 1–12 cảnh.')
             result = {'caption': str(result.get('caption', ''))[:10000], 'scenes': [
-                {'text': str(s.get('text', ''))[:1000], 'narration': str(s.get('narration', ''))[:6000],
+                {'id': uid('scene'), 'text': str(s.get('text', ''))[:1000], 'narration': str(s.get('narration', ''))[:6000],
                  'image_prompt': str(s.get('image_prompt', ''))[:6000], 'duration': max(1, min(120, float(s.get('duration', 4))))}
                 for s in result['scenes']]}
         else:
@@ -385,7 +455,8 @@ def run_job(job):
                 result = media.save_asset(provider.speech({'text': scene['narration'], 'voice': item['voice'], 'prompt': item['prompts']['speech']}), 'audio')
     with transaction() as con:
         current = get(con, 'item', item['id'])
-        if current['version'] != item['version']:
+        outdated = render_inputs(current) != render_inputs(item) if kind == 'render' else current['version'] != item['version']
+        if outdated:
             raise ValueError('Đầu vào đã được sửa trong lúc xử lý. Kết quả cũ chưa áp dụng, hãy chạy lại trên bản mới.')
         current['last_run'] = {'model': connection['model'] if kind != 'render' else 'ffmpeg', 'kind': kind, 'connection_id': data.get('connection_id'), 'prompts': item['prompts'], 'at': now(), 'cost': None}
         if kind == 'text':
@@ -424,22 +495,46 @@ def worker():
             time.sleep(0.75)
 
 
-@app.post('/api/items/<id>/approve')
-def approve(id):
-    data = body()
-    with transaction() as con:
-        item = get(con, 'item', id)
-        check_version(item, data)
-        if item['approved_id']:
-            return jsonify(item)
-        issues = readiness(item, get(con, 'product', item['product']['id']))
-        if issues:
-            raise ValueError('. '.join(issues))
+def approve_record(con, item, version):
+    check_version(item, {'version': version})
+    issues = readiness(item, get(con, 'product', item['product']['id']))
+    if issues:
+        raise ValueError('. '.join(issues))
+    if not item['approved_id']:
         approval = {'id': uid('apr'), 'created': now(), 'snapshot': item}
         put(con, 'approval', approval)
         item['approved_id'] = approval['id']
         put(con, 'item', item)
+    return item
+
+
+@app.post('/api/items/<id>/approve')
+def approve(id):
+    data = body()
+    with transaction() as con:
+        item = approve_record(con, get(con, 'item', id), data.get('version'))
     return jsonify(item)
+
+
+@app.post('/api/reviews/approve')
+def approve_many():
+    selections = body().get('items')
+    if not isinstance(selections, list) or not 1 <= len(selections) <= 200:
+        raise ValueError('Chọn từ 1 đến 200 nội dung để duyệt.')
+    if any(not isinstance(selection, dict) or not isinstance(selection.get('id'), str) for selection in selections):
+        raise ValueError('Mỗi mục duyệt cần mã nội dung và phiên bản đã xem.')
+    if len({selection['id'] for selection in selections}) != len(selections):
+        raise ValueError('Danh sách duyệt chứa mã nội dung trùng.')
+    approved, skipped = [], []
+    with transaction() as con:
+        for selection in selections:
+            try:
+                item = get(con, 'item', selection.get('id'))
+                approve_record(con, item, selection.get('version'))
+                approved.append(item['id'])
+            except ValueError as error:
+                skipped.append({'item_id': selection.get('id'), 'reason': str(error)})
+    return jsonify(approved=approved, skipped=skipped)
 
 
 @app.get('/api/items/<id>/export')

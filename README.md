@@ -13,7 +13,7 @@ Yêu cầu Python 3.12+, Node 22+, FFmpeg và FFprobe có bộ mã hóa libx264 
 
 Máy chủ phục vụ giao diện build ở cổng 3000. Khi phát triển giao diện, chạy máy chủ rồi `npm run dev` ở terminal khác. Vite dùng cổng 5173, chuyển `/api` và `/media` về 3000. Mỗi task Cloud đã được cô lập, sử dụng checkout hiện có.
 
-Dữ liệu SQLite, tư liệu, tệp video và khóa mã hóa lưu trong `.data/`, được bỏ qua bởi Git. Sao lưu toàn bộ thư mục này. Tiến trình nền khởi động lại cùng máy chủ, tác vụ đang chạy khi máy chủ dừng sẽ báo lỗi để người dùng chạy lại. Dùng một tiến trình máy chủ cho không gian cá nhân này. Chỉ cung cấp qua môi trường riêng hoặc proxy có xác thực, vì ứng dụng hiện dùng một không gian chung và chưa có đăng nhập nhiều người dùng.
+Dữ liệu SQLite, tư liệu, tệp video và khóa mã hóa lưu trong `.data/`, được bỏ qua bởi Git. Khi sao lưu bằng cách chép thư mục, dừng máy chủ rồi sao lưu toàn bộ thư mục này, gồm cả khóa mã hóa. Tiến trình nền khởi động lại cùng máy chủ, tác vụ đang chạy khi máy chủ dừng sẽ báo lỗi để người dùng chạy lại. Dùng một tiến trình máy chủ cho không gian cá nhân này. Chỉ cung cấp qua môi trường riêng hoặc proxy có xác thực, vì ứng dụng hiện dùng một không gian chung và chưa có đăng nhập nhiều người dùng.
 
 ## Thử luồng chính
 
@@ -24,6 +24,16 @@ Dữ liệu SQLite, tư liệu, tệp video và khóa mã hóa lưu trong `.data
 5. Dựng video, mở Duyệt & đăng để xem lại, duyệt, tải ZIP và đăng tay. Nhập URL bài để ghi nhận. Bản sửa caption cần duyệt lại và vẫn giữ video nếu tư liệu dựng chưa đổi.
 6. Trong Bình luận, chọn bài, nhập bình luận xin link rồi sửa hoặc sao chép câu trả lời. Xác nhận đã gửi tay nếu muốn ghi trạng thái.
 7. Nhập báo cáo CSV gồm `subid,clicks,orders,commission_vnd`, có thể thêm `record_id`. Cùng nguồn/kỳ/record_id hoặc SubID cập nhật dữ liệu đã có. Chọn kỳ rõ ràng để tránh cộng chồng các báo cáo bao phủ cùng dữ liệu.
+
+## Làm việc với lô và bản nháp
+
+Editor giữ bản nháp kịch bản, prompt, link và tư liệu trên cùng trình duyệt. Mở lại đúng video sau khi chuyển màn hình hoặc tải lại trang sẽ khôi phục phần chưa lưu. Nút Lưu chỉnh sửa gửi bản lên máy chủ. Nếu đang gõ thêm khi yêu cầu lưu chưa trả về, phần vừa gõ vẫn nằm trong bản nháp để lưu tiếp. Khi phiên bản máy chủ đã đổi, tool giữ bản nháp và cho tải JSON để đối chiếu hoặc bỏ nháp để nạp bản máy chủ. Bản nháp trên trình duyệt chỉ có ở thiết bị và trình duyệt đã dùng.
+
+Sửa prompt hoặc mô tả tạo ảnh giữ video và bản duyệt hiện có. Sửa caption hoặc link cần duyệt lại bài. Sửa đầu vào dựng như ảnh, chữ phụ đề, thời lượng hoặc audio đang dùng sẽ yêu cầu dựng lại. Video đang dựng vẫn được áp dụng nếu người dùng chỉ sửa caption hoặc prompt trong lúc chờ, và giữ phần chỉnh sửa mới đó.
+
+Dựng mục đủ tư liệu đưa lô vào hàng đợi bằng một yêu cầu. Kết quả nêu số mục đã vào hàng dựng và lý do từng mục bị bỏ qua, kể cả mục đã có video hoặc phiên bản đã thay đổi. Trong Duyệt & đăng, chọn từng bài hoặc tất cả bài đủ điều kiện rồi duyệt theo lô tối đa 200 bài mỗi lượt. Phiên bản đã chọn được giữ để bỏ qua bài thay đổi trước lúc gửi duyệt. Mục không đủ điều kiện vẫn có lý do riêng. Tác vụ lỗi hoặc đã dừng có nút Chạy lại với bản đã lưu, dùng dữ liệu mới nhất sau khi người dùng lưu chỉnh sửa.
+
+Đồng bộ nền dùng ETag để bỏ qua tải lại dữ liệu khi phiên bản chưa đổi. Tab đang ẩn dừng gọi nền, tab có tác vụ đồng bộ nhanh hơn tab nhàn rỗi. SQLite dùng WAL và giao dịch đọc riêng để giao diện xem dữ liệu trong lúc máy chủ ghi kết quả.
 
 ## API và tích hợp
 
@@ -41,3 +51,11 @@ npm run build
 ```
 
 Kiểm thử dùng dữ liệu riêng trong thư mục tạm, không sửa kho hiện tại. Bao gồm nhập/gộp CSV, phiên bản chống ghi đè, render MP4 thật, duyệt/xuất ZIP, lịch sử bản duyệt, bình luận trùng, báo cáo trùng, che khóa và quyền gửi khác nguồn.
+
+Kiểm thử giao diện dùng Playwright và Chromium, chạy riêng như sau. Có thể đặt biến `CHROMIUM_PATH` nếu trình duyệt ở đường dẫn khác.
+
+```sh
+.venv/bin/python tests/browser_workflow.py
+```
+
+Bài kiểm tra tự khởi động máy chủ với dữ liệu tạm và dừng máy chủ đó khi xong. Nó kiểm tra khôi phục nháp, gõ thêm khi đang lưu, xung đột phiên bản, dựng/duyệt theo lô và giao diện hẹp.

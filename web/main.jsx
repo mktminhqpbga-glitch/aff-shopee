@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import useItemDraft from "./useItemDraft";
 import { createRoot } from "react-dom/client";
 import "./style.css";
 
@@ -58,6 +59,7 @@ const kinds = {
   publish: "Đăng qua Muse",
 };
 const blankScene = () => ({
+  id: crypto.randomUUID(),
   text: "",
   narration: "",
   image_prompt: "",
@@ -165,31 +167,89 @@ function Action({ children, run, refresh, className = "", disabled = false }) {
   );
 }
 function App() {
-  const [page, setPage] = useState(location.hash.slice(1) || "products");
+  const [page, setPage] = useState(
+    navigation.some(([key]) => key === location.hash.slice(1))
+      ? location.hash.slice(1)
+      : "products",
+  );
   const [state, setState] = useState(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState(null);
   const [importing, setImporting] = useState(false);
-  const refresh = async () => {
+  const stateRef = useRef(null);
+  const etagRef = useRef("");
+  const requestSequence = useRef(0);
+  const refresh = useCallback(async () => {
+    const sequence = ++requestSequence.current;
     try {
-      setState(await api("/state"));
+      const response = await fetch("/api/state", {
+        cache: "no-store",
+        headers: etagRef.current ? { "If-None-Match": etagRef.current } : {},
+      });
+      if (response.status === 304) {
+        if (sequence === requestSequence.current) setError("");
+        return;
+      }
+      const result = await response.json();
+      if (!response.ok)
+        throw new Error(result.error || "Không tải được dữ liệu.");
+      if (sequence !== requestSequence.current) return;
+      etagRef.current = response.headers.get("ETag") || "";
+      stateRef.current = result;
+      setState(result);
       setError("");
-    } catch (e) {
-      setError(e.message);
+    } catch (error) {
+      if (sequence === requestSequence.current) setError(error.message);
     }
-  };
+  }, []);
   useEffect(() => {
-    refresh();
-    const timer = setInterval(refresh, 3500);
+    let stopped = false;
+    let timer;
+    let generation = 0;
+    async function poll() {
+      const run = ++generation;
+      if (document.hidden) return;
+      await refresh();
+      if (stopped || run !== generation) return;
+      const busy = stateRef.current?.jobs.some((job) =>
+        ["queued", "running"].includes(job.status),
+      );
+      timer = setTimeout(poll, busy ? 2500 : 12000);
+    }
+    function resume() {
+      clearTimeout(timer);
+      poll();
+    }
+    poll();
+    document.addEventListener("visibilitychange", resume);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", resume);
+    };
+  }, [refresh]);
+  useEffect(() => {
+    let timer;
     const handler = (event) => {
       setNotice(event.detail);
-      setTimeout(() => setNotice(null), 7000);
+      clearTimeout(timer);
+      timer = setTimeout(() => setNotice(null), 7000);
     };
     window.addEventListener("notice", handler);
     return () => {
-      clearInterval(timer);
+      clearTimeout(timer);
       window.removeEventListener("notice", handler);
     };
+  }, []);
+  useEffect(() => {
+    const sync = () =>
+      setPage(
+        navigation.some(([key]) => key === location.hash.slice(1))
+          ? location.hash.slice(1)
+          : "products",
+      );
+    window.addEventListener("hashchange", sync);
+    return () => window.removeEventListener("hashchange", sync);
   }, []);
   function go(next) {
     setPage(next);
@@ -838,11 +898,41 @@ function ImportProducts({ close, refresh }) {
     </Modal>
   );
 }
+function BulkResult({ result, items, close }) {
+  if (!result) return null;
+  const successCount = result.queued?.length ?? result.approved?.length ?? 0;
+  return (
+    <section className="callout bulk-result" role="status">
+      <div className="row between">
+        <strong>
+          {successCount} mục {result.queued ? "đã vào hàng dựng" : "đã duyệt"} ·{" "}
+          {result.skipped.length} mục bỏ qua
+        </strong>
+        <button className="small" onClick={close}>
+          Đóng kết quả
+        </button>
+      </div>
+      {result.skipped.map((entry) => {
+        const item = items.find((i) => i.id === entry.item_id);
+        return (
+          <p key={entry.item_id}>
+            {item
+              ? item.product.name + " · Biến thể " + item.variant
+              : entry.item_id}{" "}
+            — {entry.reason}
+          </p>
+        );
+      })}
+    </section>
+  );
+}
+
 function Batches({ state, refresh }) {
   const [batchId, setBatchId] = useState("");
   const [itemId, setItemId] = useState("");
   const [onlyErrors, setOnlyErrors] = useState(false);
   const [bulkPrompts, setBulkPrompts] = useState(null);
+  const [bulkResult, setBulkResult] = useState(null);
   const currentBatch = batchId || state.batches[0]?.id;
   const items = state.items.filter((i) => i.batch_id === currentBatch);
   const selected = items.find((i) => i.id === itemId) || items[0];
@@ -887,32 +977,13 @@ function Batches({ state, refresh }) {
           </button>
           <Action
             run={async () => {
-              const ready = items.filter(
-                (i) =>
-                  !i.video &&
-                  i.scenes.length &&
-                  i.scenes.every(
-                    (s) =>
-                      s.image &&
-                      s.text &&
-                      (i.silent || (s.audio && s.spoken_text === s.narration)),
-                  ) &&
-                  !state.jobs.some(
-                    (j) =>
-                      j.item_id === i.id &&
-                      j.kind === "render" &&
-                      ["queued", "running"].includes(j.status),
+              setBulkResult(
+                await api("/batches/" + currentBatch + "/render", {
+                  versions: Object.fromEntries(
+                    items.map((item) => [item.id, item.version]),
                   ),
+                }),
               );
-              if (!ready.length)
-                throw new Error(
-                  "Chưa có mục đủ ảnh, phụ đề và audio để dựng. Lưu tư liệu từng video trước.",
-                );
-              for (const item of ready)
-                await api("/items/" + item.id + "/jobs", {
-                  kind: "render",
-                  version: item.version,
-                });
             }}
             refresh={refresh}
           >
@@ -960,6 +1031,11 @@ function Batches({ state, refresh }) {
           </Action>
         </Modal>
       )}
+      <BulkResult
+        result={bulkResult}
+        items={items}
+        close={() => setBulkResult(null)}
+      />
       <div className="studio">
         <aside className="item-list">
           <div className="item-list-head">
@@ -1016,17 +1092,10 @@ function Batches({ state, refresh }) {
   );
 }
 function Editor({ item, state, refresh }) {
-  const [draft, setDraft] = useState(item);
-  const [dirty, setDirty] = useState(false);
+  const { draft, dirty, edit, discard, acceptSaved, current, storageError } =
+    useItemDraft(item);
   const [tab, setTab] = useState("scenes");
   const [connections, setConnections] = useState({});
-  useEffect(() => {
-    if (!dirty) setDraft(item);
-  }, [item.version]);
-  function edit(values) {
-    setDraft((d) => ({ ...d, ...values }));
-    setDirty(true);
-  }
   function sceneEdit(index, values) {
     edit({
       scenes: draft.scenes.map((s, n) =>
@@ -1035,27 +1104,51 @@ function Editor({ item, state, refresh }) {
     });
   }
   async function save() {
-    const updated = await api("/items/" + item.id, draft, "PUT");
-    setDraft(updated);
-    setDirty(false);
-    return updated;
+    const submitted = current.current;
+    const updated = await api("/items/" + item.id, submitted, "PUT");
+    const complete = acceptSaved(updated, submitted);
+    return complete ? updated : null;
   }
   async function upload(index, kind, file) {
+    const target = current.current.scenes[index];
     const form = new FormData();
     form.append("file", file);
     form.append("kind", kind);
     const response = await fetch("/api/assets", { method: "POST", body: form });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error);
-    sceneEdit(
-      index,
-      kind === "image"
-        ? { image: result.file }
-        : { audio: result.file, spoken_text: draft.scenes[index].narration },
-    );
+    const latest = current.current;
+    const position = latest.scenes.findIndex((scene) => scene.id === target.id);
+    if (position < 0)
+      throw new Error(
+        "Cảnh đã bị xóa trong lúc tải tư liệu. Các thay đổi khác vẫn được giữ.",
+      );
+    if (
+      kind === "audio" &&
+      latest.scenes[position].narration !== target.narration
+    )
+      throw new Error(
+        "Lời đọc đã đổi trong lúc tải audio. Chọn lại audio cho lời đọc mới.",
+      );
+    edit({
+      scenes: latest.scenes.map((scene, n) =>
+        n === position
+          ? {
+              ...scene,
+              ...(kind === "image"
+                ? { image: result.file }
+                : { audio: result.file, spoken_text: target.narration }),
+            }
+          : scene,
+      ),
+    });
   }
   async function run(kind, scene) {
-    const updated = dirty ? await save() : draft;
+    const updated = dirty ? await save() : current.current;
+    if (!updated)
+      throw new Error(
+        "Có chỉnh sửa mới trong lúc lưu. Lưu bản mới trước khi chạy tác vụ.",
+      );
     const connectionId =
       connections[kind] || state.connections.find((c) => c.kind === kind)?.id;
     await api("/items/" + item.id + "/jobs", {
@@ -1066,8 +1159,15 @@ function Editor({ item, state, refresh }) {
     });
     await refresh();
   }
-  const jobs = state.jobs.filter((j) => j.item_id === item.id).slice(0, 4);
-  const busy = jobs.some((j) => ["queued", "running"].includes(j.status));
+  const itemJobs = state.jobs.filter((job) => job.item_id === item.id);
+  const activeJobs = itemJobs.filter((job) =>
+    ["queued", "running"].includes(job.status),
+  );
+  const busy = activeJobs.length > 0;
+  const jobs = [
+    ...activeJobs,
+    ...itemJobs.filter((job) => !["queued", "running"].includes(job.status)),
+  ].slice(0, 4);
   const connectionSelect = (kind) => (
     <select
       aria-label={"Kết nối " + kinds[kind]}
@@ -1109,18 +1209,34 @@ function Editor({ item, state, refresh }) {
             Lưu chỉnh sửa
           </Action>
         </div>
+        {storageError && !dirty && <div className="alert">{storageError}</div>}
+        {dirty && (
+          <div className="draft-status" role="status">
+            <span>
+              {storageError ||
+                "Bản nháp đã lưu trên trình duyệt. Có thể quay lại sau khi chuyển màn hình."}
+            </span>
+            <button className="small" onClick={discard}>
+              Bỏ nháp, nạp bản máy chủ
+            </button>
+          </div>
+        )}
         {dirty && item.version !== draft.version && (
           <div className="alert">
-            Có bản mới từ tác vụ đang chạy. Sao chép chỉnh sửa cần giữ rồi{" "}
+            Máy chủ có phiên bản mới. Bản nháp của bạn vẫn được giữ và chưa ghi
+            đè lên bản mới.
             <button
-              onClick={() => {
-                setDraft(item);
-                setDirty(false);
-              }}
+              className="small"
+              onClick={() =>
+                download(
+                  JSON.stringify(draft, null, 2),
+                  item.id + "-draft.json",
+                  "application/json",
+                )
+              }
             >
-              Nạp bản mới
+              Tải bản nháp để đối chiếu
             </button>
-            .
           </div>
         )}
         <div className="tabs">
@@ -1279,7 +1395,7 @@ function Editor({ item, state, refresh }) {
               </div>
             )}
             {draft.scenes.map((s, index) => (
-              <article className="scene" key={index}>
+              <article className="scene" key={s.id}>
                 <div className="row between">
                   <strong>Cảnh {index + 1}</strong>
                   <div className="row">
@@ -1498,6 +1614,19 @@ function Editor({ item, state, refresh }) {
               <Badge value={j.status} />
             </div>
             {j.error && <p className="error-text">{j.error}</p>}
+            {["failed", "cancelled"].includes(j.status) && (
+              <Action
+                className="small"
+                disabled={busy || dirty}
+                run={() =>
+                  api("/jobs/" + j.id + "/retry", { version: item.version })
+                }
+                refresh={refresh}
+              >
+                Chạy lại với bản đã lưu
+              </Action>
+            )}
+
             {j.status === "queued" && (
               <Action
                 className="small"
@@ -1515,6 +1644,8 @@ function Editor({ item, state, refresh }) {
 }
 function Review({ state, refresh }) {
   const [selected, setSelected] = useState("");
+  const [selectedForApproval, setSelectedForApproval] = useState([]);
+  const [bulkResult, setBulkResult] = useState(null);
   const [filter, setFilter] = useState("");
   const [url, setUrl] = useState("");
   const [tag, setTag] = useState("unknown");
@@ -1533,6 +1664,10 @@ function Review({ state, refresh }) {
         : !!i.approved_id),
   );
   const item = items.find((i) => i.id === selected) || items[0];
+  const eligible = items.filter(
+    (item) => !item.approved_id && !item.issues.length,
+  );
+  const selectable = eligible.slice(0, 200);
   return (
     <>
       <header className="page-head">
@@ -1546,13 +1681,67 @@ function Review({ state, refresh }) {
         <select
           aria-label="Lọc bài duyệt"
           value={filter}
-          onChange={(e) => setFilter(e.target.value)}
+          onChange={(e) => {
+            setFilter(e.target.value);
+            setSelectedForApproval([]);
+          }}
         >
           <option value="">Tất cả nội dung</option>
           <option value="ready">Đủ điều kiện duyệt</option>
           <option value="approved">Đã duyệt</option>
         </select>
       </header>
+      {(eligible.length > 0 || selectedForApproval.length > 0) && (
+        <div className="selection review-selection">
+          <label className="check">
+            <input
+              type="checkbox"
+              aria-label="Chọn bài đủ điều kiện duyệt"
+              checked={
+                selectable.length > 0 &&
+                selectable.every((item) =>
+                  selectedForApproval.some(
+                    (entry) =>
+                      entry.id === item.id && entry.version === item.version,
+                  ),
+                )
+              }
+              onChange={(event) =>
+                setSelectedForApproval(
+                  event.target.checked
+                    ? selectable.map((item) => ({
+                        id: item.id,
+                        version: item.version,
+                      }))
+                    : [],
+                )
+              }
+            />{" "}
+            Chọn {selectable.length} bài đủ điều kiện
+          </label>
+          <span>
+            {selectedForApproval.length} bài đã chọn · tối đa 200 bài mỗi lượt
+          </span>
+          <Action
+            className="primary small"
+            disabled={!selectedForApproval.length}
+            run={async () => {
+              setBulkResult(
+                await api("/reviews/approve", { items: selectedForApproval }),
+              );
+              setSelectedForApproval([]);
+            }}
+            refresh={refresh}
+          >
+            Duyệt các bài đã chọn
+          </Action>
+        </div>
+      )}
+      <BulkResult
+        result={bulkResult}
+        items={state.items}
+        close={() => setBulkResult(null)}
+      />
       {!item ? (
         <Empty title="Chưa có nội dung trong bộ lọc">
           Tạo video trong Lô sản xuất để bắt đầu duyệt bài.
@@ -1561,31 +1750,54 @@ function Review({ state, refresh }) {
         <div className="review-grid">
           <section className="panel review-list">
             {items.map((i) => (
-              <button
-                key={i.id}
-                className={item.id === i.id ? "active" : ""}
-                onClick={() => setSelected(i.id)}
-              >
-                <strong>{i.product.name}</strong>
-                <small>
-                  {i.channel} · Biến thể {i.variant}
-                </small>
-                <Badge
-                  value={
-                    i.approved_id
-                      ? "done"
-                      : i.issues.length
-                        ? "unknown"
-                        : "queued"
+              <div className="review-choice" key={i.id}>
+                <input
+                  type="checkbox"
+                  aria-label={
+                    "Duyệt " + i.product.name + " biến thể " + i.variant
                   }
+                  disabled={
+                    !!i.approved_id ||
+                    !!i.issues.length ||
+                    (selectedForApproval.length >= 200 &&
+                      !selectedForApproval.some((entry) => entry.id === i.id))
+                  }
+                  checked={selectedForApproval.some(
+                    (entry) => entry.id === i.id,
+                  )}
+                  onChange={(event) =>
+                    setSelectedForApproval((old) =>
+                      event.target.checked
+                        ? [...old, { id: i.id, version: i.version }]
+                        : old.filter((entry) => entry.id !== i.id),
+                    )
+                  }
+                />
+                <button
+                  className={item.id === i.id ? "active" : ""}
+                  onClick={() => setSelected(i.id)}
                 >
-                  {i.approved_id
-                    ? "Đã duyệt"
-                    : i.issues.length
-                      ? "Chờ đủ dữ liệu"
-                      : "Chờ duyệt"}
-                </Badge>
-              </button>
+                  <strong>{i.product.name}</strong>
+                  <small>
+                    {i.channel} · Biến thể {i.variant}
+                  </small>
+                  <Badge
+                    value={
+                      i.approved_id
+                        ? "done"
+                        : i.issues.length
+                          ? "unknown"
+                          : "queued"
+                    }
+                  >
+                    {i.approved_id
+                      ? "Đã duyệt"
+                      : i.issues.length
+                        ? "Chờ đủ dữ liệu"
+                        : "Chờ duyệt"}
+                  </Badge>
+                </button>
+              </div>
             ))}
           </section>
           <section className="panel review-video">
