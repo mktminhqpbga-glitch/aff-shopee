@@ -1,0 +1,4 @@
+shop_id,product_id,name,url,price,sales,rating,commission,stock,category,features
+12345,67890,Đèn ngủ mẫu,https://shopee.vn/product/12345/67890,129000,2450,4.8,8,còn hàng,Nhà cửa,
+12345,67890,Đèn ngủ mẫu,https://shopee.vn/product/12345/67890,129000,2450,4.8,8,còn hàng,Nhà cửa,
+,,Dòng thiếu mã,,89000,,,,chưa rõ,,
